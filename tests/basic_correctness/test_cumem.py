@@ -245,6 +245,68 @@ def test_deep_sleep_async():
     asyncio.run(test())
 
 
+@create_new_process_for_each_test("fork" if not current_platform.is_rocm() else "spawn")
+@pytest.mark.parametrize(
+    "attention_backend",
+    [
+        "FLASHINFER",
+        "FLASH_ATTN",
+    ],
+)
+def test_sleep_inference_correctness(attention_backend: str):
+    """Regression test for https://github.com/vllm-project/vllm/issues/31016
+
+    FlashInfer attention backend produced incorrect outputs after a
+    sleep/wake cycle because internal state (e.g. block_table_arange)
+    was deallocated during sleep but not recreated on wake-up.
+
+    This test verifies that inference outputs remain deterministic
+    across multiple sleep/wake cycles for each attention backend.
+    """
+    import os
+    os.environ["VLLM_ATTENTION_BACKEND"] = attention_backend
+
+    model = "facebook/opt-125m"
+    prompts = [
+        "The capital of France is",
+        "Machine learning is a field of",
+    ]
+    sampling_params = SamplingParams(temperature=0, max_tokens=20)
+
+    llm = LLM(
+        model=model,
+        enable_sleep_mode=True,
+        max_model_len=512,
+        gpu_memory_utilization=0.5,
+        enforce_eager=True,
+    )
+
+    # Baseline generation
+    baseline = llm.generate(prompts, sampling_params)
+    baseline_texts = [o.outputs[0].text for o in baseline]
+
+    # Level 1 sleep (offload weights only)
+    llm.sleep(level=1)
+    llm.wake_up()
+    after_l1 = llm.generate(prompts, sampling_params)
+    l1_texts = [o.outputs[0].text for o in after_l1]
+    assert baseline_texts == l1_texts, (
+        f"Output mismatch after level 1 sleep/wake with {attention_backend}: "
+        f"{baseline_texts} != {l1_texts}"
+    )
+
+    # Rapid sleep/wake cycling
+    for _ in range(3):
+        llm.sleep(level=1)
+        llm.wake_up()
+    after_rapid = llm.generate(prompts, sampling_params)
+    rapid_texts = [o.outputs[0].text for o in after_rapid]
+    assert baseline_texts == rapid_texts, (
+        f"Output mismatch after rapid cycling with {attention_backend}: "
+        f"{baseline_texts} != {rapid_texts}"
+    )
+
+
 @requires_fp8
 def test_deep_sleep_fp8_kvcache():
     model = "Qwen/Qwen2-0.5B"
